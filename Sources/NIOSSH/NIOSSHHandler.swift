@@ -89,8 +89,19 @@ public final class NIOSSHHandler {
     }
 }
 
-@available(*, unavailable)
-extension NIOSSHHandler: Sendable {}
+// `NIOSSHHandler` is a `ChannelDuplexHandler` — the only way to interact with it
+// is through `ChannelPipeline`, which guarantees all callbacks fire on the
+// channel's event loop.  Direct access to a retained `NIOSSHHandler` reference
+// from outside the event loop is a misuse of the NIO ChannelHandler contract;
+// that contract is enforced architecturally by NIO, not by this type.
+//
+// `@unchecked Sendable` follows the same pattern used by swift-nio-ssl
+// (`NIOSSLHandler`) and swift-nio-http2 — both are ChannelDuplexHandlers
+// with mutable state protected solely by event-loop isolation.
+//
+// The original `@available(*, unavailable)` conformance from upstream was
+// overly conservative; it prevented legitimate usage without adding safety.
+extension NIOSSHHandler: @unchecked Sendable {}
 
 extension NIOSSHHandler {
     enum PendingGlobalRequestResponse {

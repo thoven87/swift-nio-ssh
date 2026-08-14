@@ -327,7 +327,7 @@ extension ByteBuffer {
     /// Prepends the given Data to this ByteBuffer.
     ///
     /// Will crash if there isn't space in the front of this buffer, so please ensure there is!
-    fileprivate mutating func prependData(_ data: Data) {
+    mutating func prependData(_ data: Data) {
         self.moveReaderIndex(to: self.readerIndex - data.count)
         self.setContiguousBytes(data, at: self.readerIndex)
     }
@@ -335,7 +335,7 @@ extension ByteBuffer {
 
 extension Data {
     /// Removes the padding bytes from a Data object.
-    fileprivate mutating func removePaddingBytes() throws {
+    mutating func removePaddingBytes() throws {
         guard let paddingLength = self.first, paddingLength >= 4 else {
             throw NIOSSHError.insufficientPadding
         }

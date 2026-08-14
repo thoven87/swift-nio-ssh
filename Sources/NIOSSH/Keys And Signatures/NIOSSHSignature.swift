@@ -42,6 +42,11 @@ extension NIOSSHSignature {
 
         case ecdsaP521(P521.Signing.ECDSASignature)
 
+        /// RSA PKCS1v15 signature (raw bytes). The hash algorithm (SHA-256 or SHA-512) is
+        /// encoded in the DigestInfo structure within the signature bytes per RFC 8017.
+        /// Used when the server host key algorithm is `rsa-sha2-256` or `rsa-sha2-512`.
+        case rsa(ByteBuffer)
+
         internal enum RawBytes {
             case byteBuffer(ByteBuffer)
             case data(Data)
@@ -59,6 +64,16 @@ extension NIOSSHSignature {
 
     /// The prefix of a P521 ECDSA public key.
     fileprivate static let ecdsaP521SignaturePrefix = "ecdsa-sha2-nistp521".utf8
+
+    /// RFC 8332 RSA with SHA-256 hash.
+    fileprivate static let rsaSha2_256SignaturePrefix = "rsa-sha2-256".utf8
+
+    /// RFC 8332 RSA with SHA-512 hash.
+    fileprivate static let rsaSha2_512SignaturePrefix = "rsa-sha2-512".utf8
+
+    /// Legacy RSA with SHA-1 (RFC 4253). Parsed but not preferred; server keys using only
+    /// this algorithm should upgrade to rsa-sha2-256.
+    fileprivate static let sshRsaSignaturePrefix = "ssh-rsa".utf8
 }
 
 extension NIOSSHSignature.BackingSignature.RawBytes: Equatable {
@@ -93,10 +108,13 @@ extension NIOSSHSignature.BackingSignature: Equatable {
             return lhs.rawRepresentation == rhs.rawRepresentation
         case (.ecdsaP521(let lhs), .ecdsaP521(let rhs)):
             return lhs.rawRepresentation == rhs.rawRepresentation
+        case (.rsa(let lhs), .rsa(let rhs)):
+            return lhs.readableBytesView.elementsEqual(rhs.readableBytesView)
         case (.ed25519, _),
             (.ecdsaP256, _),
             (.ecdsaP384, _),
-            (.ecdsaP521, _):
+            (.ecdsaP521, _),
+            (.rsa, _):
             return false
         }
     }
@@ -117,6 +135,9 @@ extension NIOSSHSignature.BackingSignature: Hashable {
         case .ecdsaP521(let sig):
             hasher.combine(3)
             hasher.combine(sig.rawRepresentation)
+        case .rsa(let sig):
+            hasher.combine(4)
+            hasher.combine(sig.readableBytesView)
         }
     }
 }
@@ -134,7 +155,19 @@ extension ByteBuffer {
             return self.writeECDSAP384Signature(baseSignature: sig)
         case .ecdsaP521(let sig):
             return self.writeECDSAP521Signature(baseSignature: sig)
+        case .rsa(let sig):
+            return self.writeRSASignature(signatureBytes: sig)
         }
+    }
+
+    private mutating func writeRSASignature(signatureBytes: ByteBuffer) -> Int {
+        // RSA signature wire format:
+        //   string "rsa-sha2-256" (or the algorithm used)
+        //   string signature-blob (raw RSA bytes)
+        var written = self.writeSSHString(NIOSSHSignature.rsaSha2_256SignaturePrefix)
+        var buf = signatureBytes
+        written += self.writeSSHString(&buf)
+        return written
     }
 
     private mutating func writeEd25519Signature(signatureBytes: NIOSSHSignature.BackingSignature.RawBytes) -> Int {
@@ -229,6 +262,10 @@ extension ByteBuffer {
                 return try buffer.readECDSAP384Signature()
             } else if bytesView.elementsEqual(NIOSSHSignature.ecdsaP521SignaturePrefix) {
                 return try buffer.readECDSAP521Signature()
+            } else if bytesView.elementsEqual(NIOSSHSignature.rsaSha2_256SignaturePrefix)
+                        || bytesView.elementsEqual(NIOSSHSignature.rsaSha2_512SignaturePrefix)
+                        || bytesView.elementsEqual(NIOSSHSignature.sshRsaSignaturePrefix) {
+                return try buffer.readRSASignature()
             } else {
                 // We don't know this signature type.
                 let signature =
@@ -313,6 +350,17 @@ extension ByteBuffer {
         return try NIOSSHSignature(
             backingSignature: .ecdsaP521(ECDSASignatureHelper.toECDSASignature(r: rBytes, s: sBytes))
         )
+    }
+
+    /// Reads an RSA signature (rsa-sha2-256, rsa-sha2-512, or legacy ssh-rsa).
+    ///
+    /// Wire format (after the algorithm-name string has been consumed):
+    ///   string signature-blob  — raw RSA signature bytes (result of RSA private-key operation)
+    ///
+    /// Not safe to call from arbitrary code as this does not return the reader index on failure.
+    private mutating func readRSASignature() throws -> NIOSSHSignature? {
+        guard let sigBytes = self.readSSHString() else { return nil }
+        return NIOSSHSignature(backingSignature: .rsa(sigBytes))
     }
 }
 

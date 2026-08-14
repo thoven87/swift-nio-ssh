@@ -508,6 +508,15 @@ extension ByteBuffer {
                     return nil
                 }
                 return .channelFailure(message)
+            case 60:
+                // SSH_MSG_EXT_INFO (RFC 8308) — sent by servers after SSH_MSG_NEWKEYS to
+                // advertise optional extensions (e.g. server-sig-algs). We don't use any
+                // server extensions, so consume the entire payload and treat as ignore.
+                // Without this case, the parser hits `default`, throws unknownType(60),
+                // `rewindOnNilOrError` rewinds the reader index, and the parser is stuck
+                // forever retrying the same ciphertext block with an advanced counter.
+                self.moveReaderIndex(forwardBy: self.readableBytes)
+                return .ignore(.init(data: ByteBuffer()))
             default:
                 throw SSHMessage.ParsingError.unknownType(type)
             }

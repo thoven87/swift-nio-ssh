@@ -36,7 +36,11 @@ public enum Constants: Sendable {
 
     public static let bundledTransportProtectionSchemes: [(NIOSSHTransportProtection & _NIOSSHSendableMetatype).Type] =
         [
+            // Preferred: AEAD ciphers (modern, no separate MAC needed).
             AES256GCMOpenSSHTransportProtection.self, AES128GCMOpenSSHTransportProtection.self,
+            // Fallback: AES-CTR + HMAC-SHA256 for legacy servers (e.g. IBM Sterling /
+            // OXiFileGateway) that do not offer AES-GCM or ChaCha20-Poly1305.
+            AES128CTRHMACSha256TransportProtection.self,
         ]
 
     /// The default value for `SSHServerConfiguration.maxAuthAttempts`: the maximum number of

@@ -361,6 +361,9 @@ extension NIOSSHCertifiedPublicKey {
             return Self.p521KeyPrefix
         case .certified:
             preconditionFailure("base key cannot be certified")
+        case .rsa:
+            // RSA keys do not have OpenSSH certificate variants in this implementation.
+            preconditionFailure("RSA keys cannot be used as certified-key base keys")
         }
     }
 

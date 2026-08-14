@@ -254,7 +254,8 @@ final class HostKeyTests: XCTestCase {
 
     func testUnrecognisedKey() throws {
         var buffer = ByteBufferAllocator().buffer(capacity: 1024)
-        buffer.writeSSHString("ssh-rsa".utf8)
+        // Use an algorithm that will never be recognised (ssh-rsa is now supported).
+        buffer.writeSSHString("unrecognised-key-algorithm".utf8)
 
         XCTAssertThrowsError(try buffer.readSSHHostKey()) { error in
             XCTAssertEqual((error as? NIOSSHError).map { $0.type }, .unknownPublicKey)
@@ -293,7 +294,9 @@ final class HostKeyTests: XCTestCase {
 
     func testUnrecognisedSignature() throws {
         var buffer = ByteBufferAllocator().buffer(capacity: 1024)
-        buffer.writeSSHString("ssh-rsa".utf8)
+        // Use an algorithm that will never be recognised (ssh-rsa, rsa-sha2-256,
+        // rsa-sha2-512 are now all supported).
+        buffer.writeSSHString("unrecognised-signature-algorithm".utf8)
 
         XCTAssertThrowsError(try buffer.readSSHSignature()) { error in
             XCTAssertEqual((error as? NIOSSHError).map { $0.type }, .unknownSignature)

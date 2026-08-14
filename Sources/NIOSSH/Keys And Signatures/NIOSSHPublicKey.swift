@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 @preconcurrency import Crypto
+import _CryptoExtras
 import Foundation
 import NIOCore
 import NIOFoundationCompat
@@ -96,10 +97,19 @@ extension NIOSSHPublicKey {
             }
         case (.certified(let key), _):
             return key.isValidSignature(signature, for: digest)
+        case (.rsa(let key), .rsa(let sigBuf)):
+            // rsa-sha2-256: server signs DigestInfo(SHA256_OID, SHA256(H)).
+            // Pass H (the exchange hash) as raw DataProtocol; CryptoExtras hashes it
+            // with SHA-256 internally, matching what the server computed.
+            guard let rsaSig = try? _RSA.Signing.RSASignature(rawRepresentation: sigBuf.readableBytesView) else { return false }
+            return digest.withUnsafeBytes { digestBytes in
+                key.isValidSignature(rsaSig, for: Data(digestBytes.bindMemory(to: UInt8.self)), padding: .insecurePKCS1v1_5)
+            }
         case (.ed25519, _),
             (.ecdsaP256, _),
             (.ecdsaP384, _),
-            (.ecdsaP521, _):
+            (.ecdsaP521, _),
+            (.rsa, _):
             return false
         }
     }
@@ -118,10 +128,14 @@ extension NIOSSHPublicKey {
             return key.isValidSignature(sig, for: bytes.readableBytesView)
         case (.certified(let key), _):
             return key.isValidSignature(signature, for: bytes)
+        case (.rsa(let key), .rsa(let sigBuf)):
+            guard let rsaSig = try? _RSA.Signing.RSASignature(rawRepresentation: sigBuf.readableBytesView) else { return false }
+            return key.isValidSignature(rsaSig, for: bytes.readableBytesView, padding: .insecurePKCS1v1_5)
         case (.ed25519, _),
             (.ecdsaP256, _),
             (.ecdsaP384, _),
-            (.ecdsaP521, _):
+            (.ecdsaP521, _),
+            (.rsa, _):
             return false
         }
     }
@@ -140,10 +154,14 @@ extension NIOSSHPublicKey {
             return key.isValidSignature(sig, for: payload.bytes.readableBytesView)
         case (.certified(let key), _):
             return key.isValidSignature(signature, for: payload)
+        case (.rsa(let key), .rsa(let sigBuf)):
+            guard let rsaSig = try? _RSA.Signing.RSASignature(rawRepresentation: sigBuf.readableBytesView) else { return false }
+            return key.isValidSignature(rsaSig, for: payload.bytes.readableBytesView, padding: .insecurePKCS1v1_5)
         case (.ed25519, _),
             (.ecdsaP256, _),
             (.ecdsaP384, _),
-            (.ecdsaP521, _):
+            (.ecdsaP521, _),
+            (.rsa, _):
             return false
         }
     }
@@ -158,6 +176,10 @@ extension NIOSSHPublicKey {
         case ecdsaP384(P384.Signing.PublicKey)
         case ecdsaP521(P521.Signing.PublicKey)
         case certified(NIOSSHCertifiedPublicKey)  // This case recursively contains `NIOSSHPublicKey`.
+        /// RSA public key. Used for server host-key verification against legacy MFT servers
+        /// (e.g. IBM Sterling, OXiFileGateway) that present `ssh-rsa` host keys. The key
+        /// is signed with `rsa-sha2-256` or `rsa-sha2-512` per RFC 8332.
+        case rsa(_RSA.Signing.PublicKey)
     }
 
     /// The prefix of an Ed25519 public key.
@@ -172,6 +194,11 @@ extension NIOSSHPublicKey {
     /// The prefix of a P521 ECDSA public key.
     internal static let ecdsaP521PublicKeyPrefix = "ecdsa-sha2-nistp521".utf8
 
+    /// The wire-format key-type identifier for RSA public keys (RFC 4253 §6.6).
+    /// Note: the signature algorithm is separately identified as `rsa-sha2-256` or
+    /// `rsa-sha2-512` in the KEXINIT and in the signature structure (RFC 8332).
+    internal static let rsaPublicKeyPrefix = "ssh-rsa".utf8
+
     internal var keyPrefix: String.UTF8View {
         switch self.backingKey {
         case .ed25519:
@@ -184,6 +211,21 @@ extension NIOSSHPublicKey {
             return Self.ecdsaP521PublicKeyPrefix
         case .certified(let base):
             return base.keyPrefix
+        case .rsa:
+            return Self.rsaPublicKeyPrefix
+        }
+    }
+
+    /// Returns true if this key is compatible with the given negotiated host-key algorithm.
+    /// For modern key types the algorithm equals the wire-format key prefix. For RSA the wire
+    /// format key prefix is always `ssh-rsa` but the negotiated algorithm is `rsa-sha2-256`
+    /// or `rsa-sha2-512` (RFC 8332).
+    internal func isCompatibleWithAlgorithm(_ algorithm: Substring) -> Bool {
+        switch self.backingKey {
+        case .rsa:
+            return algorithm == "rsa-sha2-256" || algorithm == "rsa-sha2-512" || algorithm == "ssh-rsa"
+        default:
+            return self.keyPrefix.elementsEqual(algorithm.utf8)
         }
     }
 
@@ -209,11 +251,14 @@ extension NIOSSHPublicKey.BackingKey: Equatable {
             return lhs.rawRepresentation == rhs.rawRepresentation
         case (.certified(let lhs), .certified(let rhs)):
             return lhs == rhs
+        case (.rsa(let lhs), .rsa(let rhs)):
+            return lhs.pkcs1DERRepresentation == rhs.pkcs1DERRepresentation
         case (.ed25519, _),
             (.ecdsaP256, _),
             (.ecdsaP384, _),
             (.ecdsaP521, _),
-            (.certified, _):
+            (.certified, _),
+            (.rsa, _):
             return false
         }
     }
@@ -237,6 +282,9 @@ extension NIOSSHPublicKey.BackingKey: Hashable {
         case .certified(let pkey):
             hasher.combine(5)
             hasher.combine(pkey)
+        case .rsa(let pkey):
+            hasher.combine(6)
+            hasher.combine(pkey.pkcs1DERRepresentation)
         }
     }
 }
@@ -262,6 +310,9 @@ extension ByteBuffer {
             writtenBytes += self.writeECDSAP521PublicKey(baseKey: key)
         case .certified(let key):
             return self.writeCertifiedKey(key)
+        case .rsa(let key):
+            writtenBytes += self.writeSSHString(NIOSSHPublicKey.rsaPublicKeyPrefix)
+            writtenBytes += self.writeRSAPublicKey(baseKey: key)
         }
 
         return writtenBytes
@@ -283,6 +334,9 @@ extension ByteBuffer {
             return self.writeECDSAP521PublicKey(baseKey: key)
         case .certified:
             preconditionFailure("Certified keys are the only callers of this method, and cannot contain themselves")
+        case .rsa:
+            // RSA keys are not used as certified-key base keys in this implementation.
+            preconditionFailure("RSA keys cannot be used as certified-key base keys")
         }
     }
 
@@ -310,6 +364,8 @@ extension ByteBuffer {
                 return try buffer.readECDSAP384PublicKey()
             } else if keyIdentifierBytes.elementsEqual(NIOSSHPublicKey.ecdsaP521PublicKeyPrefix) {
                 return try buffer.readECDSAP521PublicKey()
+            } else if keyIdentifierBytes.elementsEqual(NIOSSHPublicKey.rsaPublicKeyPrefix) {
+                return try buffer.readRSAPublicKey()
             } else {
                 // We don't know this public key type. Maybe the certified keys do.
                 return try buffer.readCertifiedKeyWithoutKeyPrefix(keyIdentifierBytes).map(NIOSSHPublicKey.init)
@@ -415,6 +471,110 @@ extension ByteBuffer {
     ///
     /// Not safe to call from arbitrary code as this does not return the reader index on failure: it relies on the caller performing
     /// the rewind.
+    /// Reads an RSA public key from SSH wire format.
+    /// Wire layout (after the leading "ssh-rsa" type string):
+    ///   mpint e  (public exponent)
+    ///   mpint n  (modulus)
+    /// Both mpints are read as SSH strings (4-byte big-endian length + value).
+    private mutating func readRSAPublicKey() throws -> NIOSSHPublicKey? {
+        // SSH wire format: e first, then n.
+        guard let eBytes = self.readSSHString(), let nBytes = self.readSSHString() else {
+            return nil
+        }
+
+        // Build a PKCS#1 RSAPublicKey DER: SEQUENCE { INTEGER n, INTEGER e }
+        // (DER order is n then e, opposite of SSH wire order)
+        let nDER = ByteBuffer.sshMpintToDERInteger(nBytes.readableBytesView)
+        let eDER = ByteBuffer.sshMpintToDERInteger(eBytes.readableBytesView)
+        let sequenceBody = nDER + eDER
+        let pkcs1DER = ByteBuffer.derSequence(sequenceBody)
+
+        let key = try _RSA.Signing.PublicKey(derRepresentation: Data(pkcs1DER))
+        return NIOSSHPublicKey(backingKey: .rsa(key))
+    }
+
+    /// Writes an RSA public key in SSH wire format:
+    ///   mpint e  (public exponent)
+    ///   mpint n  (modulus)
+    private mutating func writeRSAPublicKey(baseKey: _RSA.Signing.PublicKey) -> Int {
+        // Use pkcs1DERRepresentation (not derRepresentation which returns SPKI).
+        // parseRSAPublicKeyDER expects PKCS#1 format: SEQUENCE { INTEGER n, INTEGER e }.
+        var written = 0
+        let der = baseKey.pkcs1DERRepresentation
+        if let (n, e) = ByteBuffer.parseRSAPublicKeyDER(der) {
+            written += self.writeSSHString(e)  // e first in SSH wire format
+            written += self.writeSSHString(n)  // n second
+        }
+        return written
+    }
+
+    // MARK: - RSA DER helpers
+
+    /// Converts an SSH mpint byte-view (already big-endian, with leading 0x00 when needed)
+    /// into a DER INTEGER encoding. SSH mpint and DER INTEGER share the same positive-integer
+    /// encoding convention, so we just wrap with tag+length.
+    private static func sshMpintToDERInteger(_ bytes: ByteBufferView) -> [UInt8] {
+        let data = Array(bytes)
+        return [0x02] + derLength(data.count) + data
+    }
+
+    /// Wraps `contents` in a DER SEQUENCE.
+    private static func derSequence(_ contents: [UInt8]) -> [UInt8] {
+        [0x30] + derLength(contents.count) + contents
+    }
+
+    /// Encodes a DER definite length.
+    private static func derLength(_ length: Int) -> [UInt8] {
+        if length < 0x80 {
+            return [UInt8(length)]
+        } else if length < 0x100 {
+            return [0x81, UInt8(length)]
+        } else {
+            return [0x82, UInt8(length >> 8), UInt8(length & 0xFF)]
+        }
+    }
+
+    /// Parses a PKCS#1 RSAPublicKey DER (SEQUENCE { INTEGER n, INTEGER e }) and returns
+    /// (n_bytes, e_bytes) as raw big-endian Data suitable for writing as SSH mpints.
+    /// Returns nil if the DER cannot be parsed.
+    private static func parseRSAPublicKeyDER(_ der: Data) -> (n: Data, e: Data)? {
+        var idx = der.startIndex
+
+        func readByte() -> UInt8? {
+            guard idx < der.endIndex else { return nil }
+            let b = der[idx]
+            idx = der.index(after: idx)
+            return b
+        }
+
+        func readLength() -> Int? {
+            guard let first = readByte() else { return nil }
+            if first < 0x80 { return Int(first) }
+            let numBytes = Int(first & 0x7F)
+            guard numBytes > 0 && numBytes <= 4 else { return nil }
+            var length = 0
+            for _ in 0..<numBytes {
+                guard let b = readByte() else { return nil }
+                length = (length << 8) | Int(b)
+            }
+            return length
+        }
+
+        func readInteger() -> Data? {
+            guard readByte() == 0x02, let len = readLength(), len > 0 else { return nil }
+            let end = der.index(idx, offsetBy: len, limitedBy: der.endIndex) ?? der.endIndex
+            guard der.index(idx, offsetBy: len) <= der.endIndex else { return nil }
+            let value = der[idx..<end]
+            idx = end
+            return Data(value)
+        }
+
+        // Outer SEQUENCE
+        guard readByte() == 0x30, readLength() != nil else { return nil }
+        guard let n = readInteger(), let e = readInteger() else { return nil }
+        return (n: n, e: e)
+    }
+
     private mutating func readECDSAP521PublicKey() throws -> NIOSSHPublicKey? {
         // For ECDSA-P521, the key format is the string "nistp521" followed by the
         // the public point Q.

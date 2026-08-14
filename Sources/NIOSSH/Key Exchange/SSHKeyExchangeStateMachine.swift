@@ -289,7 +289,11 @@ struct SSHKeyExchangeStateMachine {
         case .keyExchangeInitSent(exchange: var exchanger, let negotiated):
             switch self.role {
             case .client:
-                guard message.hostKey.keyPrefix.elementsEqual(negotiated.negotiatedHostKeyAlgorithm.utf8) else {
+                // For most key types the wire-format key prefix equals the negotiated algorithm
+                // name. RSA is the exception: the wire format always uses "ssh-rsa" regardless
+                // of whether the negotiated signature algorithm is "rsa-sha2-256" or "rsa-sha2-512"
+                // (RFC 8332 §3.3). `isCompatibleWithAlgorithm` handles this mapping.
+                guard message.hostKey.isCompatibleWithAlgorithm(negotiated.negotiatedHostKeyAlgorithm) else {
                     throw NIOSSHError.invalidHostKeyForKeyExchange(
                         expected: negotiated.negotiatedHostKeyAlgorithm,
                         got: message.hostKey.keyPrefix
@@ -600,9 +604,13 @@ extension SSHKeyExchangeStateMachine {
         $0.keyExchangeAlgorithmNames
     }
 
-    /// All known host key algorithms.
+    /// All known host key algorithms, in preference order.
+    /// RSA (rsa-sha2-256, rsa-sha2-512) is listed after modern algorithms but before the
+    /// deprecated legacy `ssh-rsa` (SHA-1), ensuring servers that support only RSA host keys
+    /// (e.g. IBM Sterling) can still negotiate a session.
     static let supportedServerHostKeyAlgorithms: [Substring] = [
         "ssh-ed25519", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp521",
+        "rsa-sha2-256", "rsa-sha2-512",
     ]
 }
 
